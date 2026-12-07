@@ -1,5 +1,6 @@
 """Tests for writing values as text where the stream declares text."""
 
+import datetime
 import math
 import unittest
 from decimal import Decimal
@@ -61,3 +62,19 @@ class TestConformToDeclaredText(unittest.TestCase):
         record = {"a": 1.0, "b": "ok", "c": 2}
         conform_to_declared_text(record, dict.fromkeys(record, TEXT), lambda name, kind: seen.append((name, kind)))
         self.assertEqual(seen, [("a", "number"), ("c", "integer")])
+
+    def test_non_finite_decimals_are_left_alone(self):
+        record = {"nan": Decimal("NaN"), "inf": Decimal("Infinity")}
+        conform_to_declared_text(record, dict.fromkeys(record, TEXT))
+        self.assertTrue(record["nan"].is_nan())
+        self.assertEqual(record["inf"], Decimal("Infinity"))
+
+    def test_nested_values_that_cannot_be_valid_json_are_left_alone(self):
+        record = {"o": {"n": float("nan")}}
+        conform_to_declared_text(record, {"o": TEXT})
+        self.assertTrue(math.isnan(record["o"]["n"]))
+
+    def test_nested_dates_and_decimals_take_their_text(self):
+        record = {"o": {"at": datetime.datetime(2026, 12, 7, 8, 51, 25), "d": Decimal("1.5")}}
+        conform_to_declared_text(record, {"o": TEXT})
+        self.assertEqual(record, {"o": '{"at":"2026-12-07T08:51:25","d":"1.5"}'})

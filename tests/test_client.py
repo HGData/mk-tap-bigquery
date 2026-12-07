@@ -6,7 +6,7 @@ from tests.utils.mockinspector import MockInspector
 
 from sqlalchemy import create_mock_engine, engine
 from sqlalchemy.types import String, Double, Float
-from sqlalchemy_bigquery import ARRAY
+from sqlalchemy_bigquery import ARRAY, FLOAT64
 
 from singer_sdk._singerlib import Catalog, CatalogEntry
 from tap_bigquery.tap import TapBigQuery
@@ -48,7 +48,8 @@ class TestClient(unittest.TestCase):
                     { 'name': 'double_infinity', 'type': Double },
                     { 'name': 'float_field', 'type': Float },
                     { 'name': 'float_infinity', 'type': Float },
-                    { 'name': 'array_field', 'type': ARRAY },
+                    { 'name': 'array_field', 'type': ARRAY(FLOAT64) },
+                    { 'name': 'text_field', 'type': String },
                 ],
             },
         )
@@ -70,6 +71,7 @@ class TestClient(unittest.TestCase):
             "array_field": [1.0, float('inf')],
             "array_struct_field": [{"value": 1.0}, {"value": float('inf')}],
             "array_struct_struct_field": [{"value": {"value": 1.0}}],
+            "text_field": 2.5,
         })
         # when post_process
         self.assertEqual(len(tap.streams), 1)
@@ -77,10 +79,15 @@ class TestClient(unittest.TestCase):
         # expect invalid fields removed, so the result can be serialised by simplejson
         record = tap.streams['mock-schema-mock_table'].post_process(self.mock_records[0])
         json_output = BigQueryConnector().serialize_json(record)
+        # and a number in a column declared as text written as its text, reported once per column
         self.assertEqual(json_output, '{"double_field":1.0,"float_field":1.0,"array_field":[1.0]'
                          + ',"array_struct_field":[{"value":1.0},{}]'
                          + ',"array_struct_struct_field":[{"value":{"value":1.0}}]'
+                         + ',"text_field":"2.5"'
                          + '}')
+        stream = tap.streams['mock-schema-mock_table']
+        stream.post_process({"text_field": 7.0})
+        self.assertEqual(stream._properties_written_as_text, {"text_field"})
 
 
     @mock.patch("sqlalchemy.create_engine", return_value=create_mock_engine('bigquery://mockprojectid', dump))

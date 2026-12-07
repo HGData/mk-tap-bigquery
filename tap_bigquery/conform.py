@@ -77,11 +77,29 @@ def _as_text(value: object) -> str | None:
         if math.isnan(value) or math.isinf(value):
             return None
         return repr(value)
-    if isinstance(value, (int, Decimal)):
+    if isinstance(value, Decimal):
+        return str(value) if value.is_finite() else None
+    if isinstance(value, int):
         return str(value)
     if isinstance(value, (dict, list)):
-        return json.dumps(value, separators=(",", ":"), default=str)
+        try:
+            return json.dumps(value, separators=(",", ":"), default=_json_default, allow_nan=False)
+        except ValueError:
+            return None
     return None
+
+
+def _json_default(value: object) -> str:
+    """Return the JSON text for a nested value json cannot write on its own.
+
+    Args:
+        value: A date, time, Decimal or other nested value.
+
+    Returns:
+        Its ISO text when it has one, else its string form.
+    """
+    isoformat = getattr(value, "isoformat", None)
+    return isoformat() if callable(isoformat) else str(value)
 
 
 def conform_to_declared_text(
