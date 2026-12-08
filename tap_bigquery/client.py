@@ -17,6 +17,7 @@ from google.cloud import bigquery
 from singer_sdk import SQLStream
 from singer_sdk.helpers._batch import JSONLinesEncoding
 
+from tap_bigquery.conform import conform_to_declared_text, text_declared_properties
 from tap_bigquery.connector import REPLICATION_KEY_TYPES, BigQueryConnector
 
 if TYPE_CHECKING:
@@ -90,12 +91,52 @@ class BigQueryStream(SQLStream):
                         self.prepare_serialisation(v_i, _keychain[:] + [key])
         return _dict
 
-    def post_process(  # noqa: PLR6301
+    def post_process(
         self,
         row: types.Record,
         context: types.Context | None = None,  # noqa: ARG002
     ) -> dict | None:
-        return self.prepare_serialisation(row)
+        """Drop values JSON cannot carry, then write as text each value declared as text.
+
+        Args:
+            row: A record from the query.
+            context: The stream partition context, unused.
+
+        Returns:
+            The record, ready to write.
+        """
+        self.prepare_serialisation(row)
+        return conform_to_declared_text(
+            row,
+            self._text_declared_properties,
+            self._note_value_written_as_text,
+        )
+
+    @cached_property
+    def _text_declared_properties(self) -> dict[str, frozenset[str]]:
+        """The stream's properties declared as plain text, worked out once per stream."""
+        return text_declared_properties(self.schema.get("properties", {}))
+
+    @cached_property
+    def _conversions_reported(self) -> set[tuple[str, str]]:
+        """Property and JSON type pairs already reported, so each is logged once."""
+        return set()
+
+    def _note_value_written_as_text(self, name: str, value_type: str) -> None:
+        """Log, once per property and type, that such values are written as text.
+
+        Args:
+            name: The property whose value was written as text.
+            value_type: The JSON type the value arrived as.
+        """
+        if (name, value_type) in self._conversions_reported:
+            return
+        self._conversions_reported.add((name, value_type))
+        self.logger.warning(
+            "Writing %s values of '%s' as text: the stream's schema declares it as text",
+            value_type,
+            name,
+        )
 
     def get_records(
         self,

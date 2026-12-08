@@ -6,7 +6,7 @@ from tests.utils.mockinspector import MockInspector
 
 from sqlalchemy import create_mock_engine, engine
 from sqlalchemy.types import String, Double, Float
-from sqlalchemy_bigquery import ARRAY
+from sqlalchemy_bigquery import ARRAY, FLOAT64
 
 from singer_sdk._singerlib import Catalog, CatalogEntry
 from tap_bigquery.tap import TapBigQuery
@@ -48,7 +48,8 @@ class TestClient(unittest.TestCase):
                     { 'name': 'double_infinity', 'type': Double },
                     { 'name': 'float_field', 'type': Float },
                     { 'name': 'float_infinity', 'type': Float },
-                    { 'name': 'array_field', 'type': ARRAY },
+                    { 'name': 'array_field', 'type': ARRAY(FLOAT64) },
+                    { 'name': 'text_field', 'type': String },
                 ],
             },
         )
@@ -70,17 +71,28 @@ class TestClient(unittest.TestCase):
             "array_field": [1.0, float('inf')],
             "array_struct_field": [{"value": 1.0}, {"value": float('inf')}],
             "array_struct_struct_field": [{"value": {"value": 1.0}}],
+            "text_field": 2.5,
         })
-        # when post_process
+        # when post_process, twice with a number in the column declared as text
         self.assertEqual(len(tap.streams), 1)
+        stream = tap.streams['mock-schema-mock_table']
+        with self.assertLogs(stream.logger, level="WARNING") as logs:
+            record = stream.post_process(self.mock_records[0])
+            stream.post_process({"text_field": 7.0})
 
-        # expect invalid fields removed, so the result can be serialised by simplejson
-        record = tap.streams['mock-schema-mock_table'].post_process(self.mock_records[0])
+        # expect invalid fields removed, so the result can be serialised by simplejson,
+        # and the number written as its text
         json_output = BigQueryConnector().serialize_json(record)
         self.assertEqual(json_output, '{"double_field":1.0,"float_field":1.0,"array_field":[1.0]'
                          + ',"array_struct_field":[{"value":1.0},{}]'
                          + ',"array_struct_struct_field":[{"value":{"value":1.0}}]'
+                         + ',"text_field":"2.5"'
                          + '}')
+        # and the conversion reported once for the column, beside the infinities dropped
+        conversions = [r.getMessage() for r in logs.records if "'text_field'" in r.getMessage()]
+        self.assertEqual(conversions, [
+            "Writing number values of 'text_field' as text: the stream's schema declares it as text",
+        ])
 
 
     @mock.patch("sqlalchemy.create_engine", return_value=create_mock_engine('bigquery://mockprojectid', dump))
@@ -96,8 +108,7 @@ class TestClient(unittest.TestCase):
             },
         )
     )
-    @mock.patch("singer_sdk.SQLStream.get_records", return_value=mock_records)
-    def test_record_serialisable(self, mock_engine, mock_inspector, mock_tap_records):
+    def test_record_serialisable(self, _mock_inspect, _mock_create_engine):
         # given a mock DB schema
         # given a mock DB table
         # given a tap instance with catalog discovered from sqlalchemy
@@ -106,16 +117,18 @@ class TestClient(unittest.TestCase):
             catalog=self.mock_catalog,
         )
         # given an sqlachemy result set contains floats with None values
-        self.mock_records.append({
+        result_set = [{
             "string_field": "jam",
             "float_field": 0.0,
             "float_none": None,
-        })
+        }]
         # when get_records
         self.assertEqual(len(tap.streams), 1)
-        records = tap.streams['mock-schema-mock_table'].get_records(partition = None)
+        with mock.patch("singer_sdk.SQLStream.get_records", return_value=result_set):
+            records = list(tap.streams['mock-schema-mock_table'].get_records(partition = None))
 
-        # expect the result can be serialised by simplejson
+        # expect the one record back, serialisable by simplejson
+        self.assertEqual(len(records), 1)
         for record in records:
             json_output = BigQueryConnector().serialize_json(record)
             self.assertEqual(json_output, '{"string_field":"jam","float_field":0.0,"float_none":null}')
@@ -123,8 +136,7 @@ class TestClient(unittest.TestCase):
 
     @mock.patch("sqlalchemy.create_engine", return_value=create_mock_engine('bigquery://mockprojectid', dump))
     @mock.patch("sqlalchemy.inspect", return_value=MockInspector())
-    @mock.patch("singer_sdk.SQLStream.get_records", return_value=mock_records)
-    def test_catalog_supplied(self, mock_engine, mock_inspector, mock_sql_tap):
+    def test_catalog_supplied(self, _mock_inspect, _mock_create_engine):
         # given a mock DB schema
         # given a mock DB table
         # given a tap instance with catalog defining one dataset
@@ -161,15 +173,17 @@ class TestClient(unittest.TestCase):
             catalog=self.mock_catalog,
         )
         # given an sqlachemy result set contains floats with None values
-        self.mock_records.append({
+        result_set = [{
             "string_field": "jam",
             "float_field": 0.0,
-        })
+        }]
         # when get_records
         self.assertEqual(len(tap.streams), 1)
-        records = tap.streams['mock_table'].get_records(partition = None)
+        with mock.patch("singer_sdk.SQLStream.get_records", return_value=result_set):
+            records = list(tap.streams['mock_table'].get_records(partition = None))
 
-        # expect the result can be serialised by simplejson
+        # expect the one record back, serialisable by simplejson
+        self.assertEqual(len(records), 1)
         for record in records:
             json_output = BigQueryConnector().serialize_json(record)
             self.assertEqual(json_output, '{"string_field":"jam","float_field":0.0}')
@@ -186,8 +200,7 @@ class TestClient(unittest.TestCase):
             },
         )
     )
-    @mock.patch("singer_sdk.SQLStream.get_records", return_value=mock_records)
-    def test_catalog_discovery(self, mock_engine, mock_inspector, mock_sql_tap):
+    def test_catalog_discovery(self, _mock_inspect, _mock_create_engine):
         # given a mock DB schema
         # given a mock DB table
         # given a tap instance with catalog discovered from sqlalchemy
@@ -195,15 +208,17 @@ class TestClient(unittest.TestCase):
             config=self.mock_config,
             catalog=self.mock_catalog,
         )
-        # given an sqlachemy result set contains floats with None values
-        self.mock_records.append({
+        # given an sqlachemy result set holding one string
+        result_set = [{
             "string_field": "jam",
-        })
+        }]
         # when get_records
         self.assertEqual(len(tap.streams), 1)
-        records = tap.streams['mock-schema-mock_table'].get_records(partition = None)
+        with mock.patch("singer_sdk.SQLStream.get_records", return_value=result_set):
+            records = list(tap.streams['mock-schema-mock_table'].get_records(partition = None))
 
-        # expect the result can be serialised by simplejson
+        # expect the one record back, serialisable by simplejson
+        self.assertEqual(len(records), 1)
         for record in records:
             json_output = BigQueryConnector().serialize_json(record)
             self.assertEqual(json_output, '{"string_field":"jam"}')
