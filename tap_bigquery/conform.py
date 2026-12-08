@@ -4,13 +4,18 @@ The S3 writer after this tap checks each record against the stream's schema and
 fails the whole pull on the first value whose type the schema does not allow.
 The declared types come from the stored schema of the table or view, while the
 values come from the query result, so a column can be declared as text and still
-arrive as a number. Such a value is written as its text here. A value whose type
-the schema already allows is left exactly as it is.
+arrive as a number or a boolean. Such a value is written as its text here, so the
+record matches what was declared.
+
+Only top-level numbers and booleans under a plain text declaration change. A
+column that declares a format, such as date-time, keeps its value, because the
+writer would parse a number written there as text into a wrong date. Nested
+values keep theirs too, so a BigQuery JSON column, which reflects as text, still
+fails at the writer on an object or array cell, as it did before.
 """
 
 from __future__ import annotations
 
-import json
 import math
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -19,126 +24,87 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-def _declared_types(property_schema: dict) -> set[str] | None:
-    """Return the JSON types a property schema declares.
+def text_declared_properties(properties: dict) -> dict[str, frozenset[str]]:
+    """Return the properties declared as plain text, with their declared types.
+
+    Computed once per stream, so the per-record step looks only at these.
 
     Args:
-        property_schema: One entry of the stream schema's properties.
+        properties: The "properties" of the stream's schema.
 
     Returns:
-        The declared type names, or None for a schema without a plain type.
+        Each property whose declared types include "string" and that declares no
+        format, mapped to its declared type names.
     """
-    declared = property_schema.get("type")
-    if isinstance(declared, str):
-        return {declared}
-    if isinstance(declared, list):
-        return {name for name in declared if isinstance(name, str)}
-    return None
+    text_declared = {}
+    for name, property_schema in properties.items():
+        if not isinstance(property_schema, dict) or "format" in property_schema:
+            continue
+        declared = property_schema.get("type")
+        if isinstance(declared, str):
+            declared = [declared]
+        if not isinstance(declared, list) or "string" not in declared:
+            continue
+        text_declared[name] = frozenset(t for t in declared if isinstance(t, str))
+    return text_declared
 
 
-def _json_type(value: object) -> str | None:
-    """Return the JSON-schema type name of a record value.
+def _as_text(value: object, declared: frozenset[str]) -> tuple[str, str] | None:
+    """Return the JSON type and the text of a value its declaration does not allow.
 
     Args:
-        value: A record value.
+        value: A top-level record value.
+        declared: The JSON types its column declares, "string" among them.
 
     Returns:
-        The type name, or None for a value JSON has no type name for.
+        The value's JSON type name and its text, or None to leave the value as it
+        is. Non-finite numbers are never converted: this stream drops infinite
+        floats before this step, and the SDK writes NaN as null after it.
     """
     if isinstance(value, bool):
-        return "boolean"
+        return None if "boolean" in declared else ("boolean", "true" if value else "false")
     if isinstance(value, int):
-        return "integer"
-    if isinstance(value, (float, Decimal)):
-        return "number"
-    if isinstance(value, str):
-        return "string"
-    if isinstance(value, dict):
-        return "object"
-    if isinstance(value, list):
-        return "array"
-    return None
-
-
-def _as_text(value: object) -> str | None:
-    """Return the text a value is written as when its column is declared as text.
-
-    Booleans and nested values take their JSON spelling, not Python's.
-
-    Args:
-        value: A record value whose JSON type the schema does not allow.
-
-    Returns:
-        The value's text, or None to leave the value for the writer to judge.
-    """
-    if isinstance(value, bool):
-        return "true" if value else "false"
+        return None if declared & {"integer", "number"} else ("integer", str(value))
     if isinstance(value, float):
-        if math.isnan(value) or math.isinf(value):
+        if "number" in declared or not math.isfinite(value):
             return None
-        return repr(value)
+        if "integer" in declared and value.is_integer():
+            return None
+        return ("number", repr(value))
     if isinstance(value, Decimal):
-        return str(value) if value.is_finite() else None
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, (dict, list)):
-        try:
-            return json.dumps(value, separators=(",", ":"), default=_json_default, allow_nan=False)
-        except ValueError:
+        if "number" in declared or not value.is_finite():
             return None
+        if "integer" in declared and value == value.to_integral_value():
+            return None
+        return ("number", format(value, "f"))
     return None
-
-
-def _json_default(value: object) -> str:
-    """Return the JSON text for a nested value json cannot write on its own.
-
-    Args:
-        value: A date, time, Decimal or other nested value.
-
-    Returns:
-        Its ISO text when it has one, else its string form.
-    """
-    isoformat = getattr(value, "isoformat", None)
-    return isoformat() if callable(isoformat) else str(value)
 
 
 def conform_to_declared_text(
     record: dict,
-    properties: dict,
+    text_declared: dict[str, frozenset[str]],
     on_convert: Callable[[str, str], None] | None = None,
 ) -> dict:
-    """Write as text each value declared as text that arrived as another JSON type.
-
-    Only top-level values change, and only toward text. A null, a value whose
-    type the schema allows, and a value of a column not declared as text are all
-    left as they are, so a mismatch in any other direction still reaches the
-    writer and fails as it did before.
+    """Write as text each number or boolean whose column is declared as plain text.
 
     Args:
         record: The record to conform; it is changed in place.
-        properties: The "properties" of the stream's schema.
+        text_declared: The stream's plain-text properties, from
+            text_declared_properties.
         on_convert: Called with the property name and the value's JSON type for
             each value written as text.
 
     Returns:
         The same record.
     """
-    for name, value in list(record.items()):
+    for name, declared in text_declared.items():
+        value = record.get(name)
         if value is None:
             continue
-        property_schema = properties.get(name)
-        if not isinstance(property_schema, dict):
+        converted = _as_text(value, declared)
+        if converted is None:
             continue
-        declared = _declared_types(property_schema)
-        value_type = _json_type(value)
-        if declared is None or value_type is None or "string" not in declared:
-            continue
-        if value_type in declared or (value_type == "integer" and "number" in declared):
-            continue
-        text = _as_text(value)
-        if text is None:
-            continue
-        record[name] = text
+        value_type, record[name] = converted
         if on_convert is not None:
             on_convert(name, value_type)
     return record
